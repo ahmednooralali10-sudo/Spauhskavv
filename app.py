@@ -22,7 +22,7 @@ from XCT_d9dd61f8 import SendInvite
 
 ACCOUNTS_FILE = os.environ.get("XCT_ACCOUNTS_FILE", os.path.join(BASE, "XCT_accounts.json"))
 API_KEY = os.environ.get("XCT_API_KEY", "")
-HOST = os.environ.get("XCT_HOST", "127.0.0.1")
+HOST = os.environ.get("XCT_HOST", os.environ.get("HOST", "0.0.0.0"))
 PORT = int(os.environ.get("PORT", os.environ.get("XCT_PORT", "8080")))
 ACCOUNT_TIMEOUT = int(os.environ.get("XCT_ACCOUNT_TIMEOUT", "90"))
 DEFAULT_WAIT_SECONDS = float(os.environ.get("XCT_WAIT_SECONDS", "3"))
