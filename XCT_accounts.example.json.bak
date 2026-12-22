@@ -1,0 +1,8 @@
+[
+  {
+    "uid": "BOT_ACCOUNT_UID",
+    "password": "BOT_ACCOUNT_PASSWORD",
+    "name": "bot-name",
+    "region": "ME"
+  }
+]
