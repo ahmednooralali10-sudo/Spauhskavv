@@ -26,10 +26,11 @@ HOST = os.environ.get("XCT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", os.environ.get("XCT_PORT", "8080")))
 ACCOUNT_TIMEOUT = int(os.environ.get("XCT_ACCOUNT_TIMEOUT", "90"))
 DEFAULT_WAIT_SECONDS = float(os.environ.get("XCT_WAIT_SECONDS", "3"))
-DEFAULT_DELAY = float(os.environ.get("XCT_DELAY", "1"))
+DEFAULT_DELAY = float(os.environ.get("XCT_DELAY", "0"))
+CONCURRENCY = max(1, int(os.environ.get("XCT_CONCURRENCY", "10")))
 
 JOBS = {}
-RUN_LOCK = asyncio.Lock()
+RESULTS_LOCK = asyncio.Lock()
 
 
 def flat(d, prefix=""):
@@ -56,7 +57,8 @@ def load_accounts():
 
 
 async def run_one_account(acc, target, region, wait_seconds):
-    started = time.time()
+    started = time.perf_counter()
+    timings = {}
     result = {
         "name": acc.get("name", ""),
         "leader_id": None,
@@ -66,6 +68,7 @@ async def run_one_account(acc, target, region, wait_seconds):
         "ok": False,
         "error": None,
         "seconds": 0,
+        "timings": timings,
     }
     w = None
     cw = None
@@ -74,9 +77,14 @@ async def run_one_account(acc, target, region, wait_seconds):
         if not acc.get("uid") or not acc.get("password"):
             raise ValueError("account missing uid/password")
         region = acc.get("region") or region
+
+        t0 = time.perf_counter()
         open_id, access_token = await GeNeRaTeAccEss(acc["uid"], acc["password"])
+        timings["oauth"] = round(time.perf_counter() - t0, 2)
         if not open_id or not access_token:
             raise RuntimeError("guest_oauth_failed")
+
+        t0 = time.perf_counter()
         resp = await MajorLogin(await EncRypTMajoRLoGin(open_id, access_token, 2))
         if not resp or b"Protection Bypass" in resp:
             raise RuntimeError("major_login_rejected_or_banned")
@@ -88,23 +96,31 @@ async def run_one_account(acc, target, region, wait_seconds):
             auth.token,
         )
         info = await DecRypTLoGinDaTa(ld)
+        timings["login"] = round(time.perf_counter() - t0, 2)
         result["leader_id"] = int(auth.account_uid)
 
+        t0 = time.perf_counter()
         cip, cport = info.AccountIP_Port.split(":")
-        cpkt = await xAuThSTarTuP(int(auth.account_uid), auth.token, int(auth.timestamp),
-                                  auth.key, auth.iv, chat=True)
+        cpkt = await xAuThSTarTuP(
+            int(auth.account_uid), auth.token, int(auth.timestamp),
+            auth.key, auth.iv, chat=True
+        )
         cr, cw = await asyncio.wait_for(asyncio.open_connection(cip, int(cport)), 15)
         cw.write(bytes.fromhex(cpkt))
         await cw.drain()
-        await asyncio.sleep(1)
 
         ip, port = info.Online_IP_Port.split(":")
-        pkt = await xAuThSTarTuP(int(auth.account_uid), auth.token, int(auth.timestamp),
-                                 auth.key, auth.iv)
+        pkt = await xAuThSTarTuP(
+            int(auth.account_uid), auth.token, int(auth.timestamp),
+            auth.key, auth.iv
+        )
         r, w = await asyncio.wait_for(asyncio.open_connection(ip, int(port)), 15)
         w.write(bytes.fromhex(pkt))
         await w.drain()
+        timings["connect"] = round(time.perf_counter() - t0, 2)
 
+        team_ready = asyncio.Event()
+        target_ready = asyncio.Event()
         state = {"team_code": "", "chatcode": "", "target_present": False, "frames": 0}
 
         async def collector():
@@ -135,8 +151,11 @@ async def run_one_account(acc, target, region, wait_seconds):
                                     state["team_code"] = str(m["5.11"]).zfill(7)
                                 if "5.17" in m:
                                     state["chatcode"] = str(m["5.17"])
+                                if state["team_code"] and state["chatcode"]:
+                                    team_ready.set()
                                 if str(target) in [str(v) for _, v in fl]:
                                     state["target_present"] = True
+                                    target_ready.set()
                             except Exception:
                                 pass
             except asyncio.CancelledError:
@@ -160,44 +179,52 @@ async def run_one_account(acc, target, region, wait_seconds):
             except asyncio.CancelledError:
                 pass
 
-        tasks = [asyncio.create_task(collector()),
-                 asyncio.create_task(chat_collector()),
-                 asyncio.create_task(keepalive())]
+        tasks = [
+            asyncio.create_task(collector()),
+            asyncio.create_task(chat_collector()),
+            asyncio.create_task(keepalive()),
+        ]
 
-        await asyncio.sleep(2)
+        t0 = time.perf_counter()
         p = await CreateNewSquad(auth.key, auth.iv, region)
         w.write(bytes.fromhex(p) if isinstance(p, str) else p)
         await w.drain()
-        for _ in range(12):
-            if state["team_code"] and state["chatcode"]:
-                break
-            await asyncio.sleep(0.5)
+        try:
+            await asyncio.wait_for(team_ready.wait(), timeout=6.0)
+        except asyncio.TimeoutError:
+            pass
+        timings["squad"] = round(time.perf_counter() - t0, 2)
+
         result["team_code"] = state["team_code"]
         if not state["team_code"]:
             raise RuntimeError("squad_create_no_team_code")
 
         if state["chatcode"]:
             try:
-                jc = await AutH_Chat(3, int(auth.account_uid), state["chatcode"],
-                                     auth.key, auth.iv)
+                jc = await AutH_Chat(
+                    3, int(auth.account_uid), state["chatcode"], auth.key, auth.iv
+                )
                 cw.write(bytes.fromhex(jc) if isinstance(jc, str) else jc)
                 await cw.drain()
             except Exception:
                 pass
-        await asyncio.sleep(1)
 
+        t0 = time.perf_counter()
         inv = await SendInvite(target, auth.key, auth.iv, region)
         w.write(bytes.fromhex(inv) if isinstance(inv, str) else inv)
         await w.drain()
+        timings["invite"] = round(time.perf_counter() - t0, 2)
         result["invite_sent"] = True
         result["ok"] = True
 
-        waited = 0.0
-        while waited < wait_seconds:
-            if state["target_present"] and waited >= 1:
-                break
-            await asyncio.sleep(0.25)
-            waited += 0.25
+        if wait_seconds > 0:
+            t0 = time.perf_counter()
+            try:
+                await asyncio.wait_for(target_ready.wait(), timeout=wait_seconds)
+            except asyncio.TimeoutError:
+                pass
+            timings["wait_target"] = round(time.perf_counter() - t0, 2)
+
         result["target_present"] = state["target_present"]
         result["team_code"] = state["team_code"]
     except Exception as e:
@@ -206,47 +233,69 @@ async def run_one_account(acc, target, region, wait_seconds):
     finally:
         for t in tasks:
             t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if w is not None:
             w.close()
         if cw is not None:
             cw.close()
-        result["seconds"] = round(time.time() - started, 1)
+        result["seconds"] = round(time.perf_counter() - started, 2)
     return result
 
 
 async def run_job(job):
-    async with RUN_LOCK:
-        job["status"] = "running"
-        job["started_at"] = int(time.time())
-        try:
-            accounts = job["_accounts"]
-            for i, acc in enumerate(accounts):
-                job["current"] = {"index": i + 1, "name": acc.get("name", "")}
-                print(f"[{job['job_id']}] account {i + 1}/{len(accounts)} "
-                      f"{acc.get('name', '')} -> {job['uid']}", flush=True)
-                try:
-                    res = await asyncio.wait_for(
-                        run_one_account(acc, job["uid"], job["region"], job["wait_seconds"]),
-                        ACCOUNT_TIMEOUT,
-                    )
-                except asyncio.TimeoutError:
-                    res = {"name": acc.get("name", ""), "leader_id": None, "team_code": "",
-                           "invite_sent": False, "target_present": False, "ok": False,
-                           "error": "account_timeout", "seconds": ACCOUNT_TIMEOUT}
-                res["index"] = i + 1
+    job["status"] = "running"
+    job["started_at"] = int(time.time())
+    sem = asyncio.Semaphore(CONCURRENCY)
+
+    async def worker(i, acc):
+        async with sem:
+            job["current"] = {"index": i + 1, "name": acc.get("name", "")}
+            print(
+                f"[{job['job_id']}] account {i + 1}/{job['total']} "
+                f"{acc.get('name', '')} -> {job['uid']}",
+                flush=True,
+            )
+            try:
+                res = await asyncio.wait_for(
+                    run_one_account(acc, job["uid"], job["region"], job["wait_seconds"]),
+                    ACCOUNT_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                res = {
+                    "name": acc.get("name", ""),
+                    "leader_id": None,
+                    "team_code": "",
+                    "invite_sent": False,
+                    "target_present": False,
+                    "ok": False,
+                    "error": "account_timeout",
+                    "seconds": ACCOUNT_TIMEOUT,
+                    "timings": {},
+                }
+            res["index"] = i + 1
+            async with RESULTS_LOCK:
                 job["results"].append(res)
-                print(f"[{job['job_id']}] account {i + 1} ok={res['ok']} "
-                      f"sent={res['invite_sent']} present={res['target_present']} "
-                      f"team={res['team_code']} error={res['error']}", flush=True)
-                if i + 1 < len(accounts) and job["delay"] > 0:
-                    await asyncio.sleep(job["delay"])
-            job["status"] = "done"
-        except Exception as e:
-            job["status"] = "error"
-            job["error"] = f"{type(e).__name__}: {e}"[:200]
-        finally:
-            job["current"] = None
-            job["finished_at"] = int(time.time())
+            print(
+                f"[{job['job_id']}] account {i + 1} ok={res['ok']} "
+                f"sent={res['invite_sent']} present={res['target_present']} "
+                f"team={res['team_code']} sec={res['seconds']} "
+                f"timings={res.get('timings')} error={res['error']}",
+                flush=True,
+            )
+            if job["delay"] > 0:
+                await asyncio.sleep(job["delay"])
+
+    try:
+        accounts = job["_accounts"]
+        await asyncio.gather(*(worker(i, acc) for i, acc in enumerate(accounts)))
+        job["status"] = "done"
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = f"{type(e).__name__}: {e}"[:200]
+    finally:
+        job["current"] = None
+        job["finished_at"] = int(time.time())
 
 
 def public_job(job):
@@ -264,6 +313,7 @@ def public_job(job):
         "current": job["current"],
         "wait_seconds": job["wait_seconds"],
         "delay": job["delay"],
+        "concurrency": CONCURRENCY,
         "results": results,
         "error": job.get("error"),
         "created_at": job["created_at"],
@@ -298,8 +348,13 @@ async def health(request):
     except Exception:
         count = -1
     running = [j["job_id"] for j in JOBS.values() if j["status"] in ("queued", "running")]
-    return web.json_response({"ok": True, "service": "XCT OB56 Invite API",
-                              "accounts": count, "active_jobs": running})
+    return web.json_response({
+        "ok": True,
+        "service": "XCT OB56 Invite API",
+        "accounts": count,
+        "concurrency": CONCURRENCY,
+        "active_jobs": running,
+    })
 
 
 async def index(request):
@@ -308,7 +363,7 @@ async def index(request):
         "service": "XCT OB56 Invite API",
         "endpoints": {
             "health": "/health",
-            "invite_all_accounts_sequentially": "/inv?uid=<PLAYER_ID>",
+            "invite_all_accounts": "/inv?uid=<PLAYER_ID>",
             "invite_first_5": "/inv?uid=<PLAYER_ID>&limit=5",
             "job_status": "/inv/status?job_id=<JOB_ID>",
         },
@@ -327,7 +382,8 @@ async def inv(request):
         return web.json_response({"ok": False, "error": f"accounts_file_error: {e}"}, status=500)
     if not accounts:
         return web.json_response(
-            {"ok": False, "error": "no accounts in XCT_accounts.json"}, status=500)
+            {"ok": False, "error": "no accounts in XCT_accounts.json"}, status=500
+        )
     limit = clamp_int(request.query.get("limit"), len(accounts), 1, len(accounts))
     accounts = accounts[:limit]
     job = {
@@ -372,8 +428,11 @@ def main():
     app.router.add_get("/health", health)
     app.router.add_get("/inv", inv)
     app.router.add_get("/inv/status", inv_status)
-    print(f"XCT OB56 Invite API on http://{HOST}:{PORT} accounts_file={ACCOUNTS_FILE}",
-          flush=True)
+    print(
+        f"XCT OB56 Invite API on http://{HOST}:{PORT} "
+        f"accounts_file={ACCOUNTS_FILE} concurrency={CONCURRENCY}",
+        flush=True,
+    )
     web.run_app(app, host=HOST, port=PORT)
 
 
