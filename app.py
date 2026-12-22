@@ -25,9 +25,11 @@ API_KEY = os.environ.get("XCT_API_KEY", "")
 HOST = os.environ.get("XCT_HOST", os.environ.get("HOST", "0.0.0.0"))
 PORT = int(os.environ.get("PORT", os.environ.get("XCT_PORT", "8080")))
 ACCOUNT_TIMEOUT = int(os.environ.get("XCT_ACCOUNT_TIMEOUT", "90"))
-DEFAULT_WAIT_SECONDS = float(os.environ.get("XCT_WAIT_SECONDS", "3"))
+DEFAULT_WAIT_SECONDS = float(os.environ.get("XCT_WAIT_SECONDS", "0"))
 DEFAULT_DELAY = float(os.environ.get("XCT_DELAY", "0"))
-CONCURRENCY = max(1, int(os.environ.get("XCT_CONCURRENCY", "10")))
+BATCH_SIZE = max(1, int(os.environ.get("XCT_BATCH_SIZE", "20")))
+CONCURRENCY = max(1, int(os.environ.get("XCT_CONCURRENCY", str(BATCH_SIZE))))
+MAX_STORED_RESULTS = max(100, int(os.environ.get("XCT_MAX_RESULTS", "500")))
 
 JOBS = {}
 RESULTS_LOCK = asyncio.Lock()
@@ -247,12 +249,18 @@ async def run_job(job):
     job["status"] = "running"
     job["started_at"] = int(time.time())
     sem = asyncio.Semaphore(CONCURRENCY)
+    cursor = 0
+    cycle = 0
 
-    async def worker(i, acc):
+    async def worker(global_idx, acc):
+        if job.get("stop_requested"):
+            return
         async with sem:
-            job["current"] = {"index": i + 1, "name": acc.get("name", "")}
+            if job.get("stop_requested"):
+                return
+            job["current"] = {"index": global_idx, "name": acc.get("name", "")}
             print(
-                f"[{job['job_id']}] account {i + 1}/{job['total']} "
+                f"[{job['job_id']}] cycle={cycle} acc={global_idx} "
                 f"{acc.get('name', '')} -> {job['uid']}",
                 flush=True,
             )
@@ -273,23 +281,55 @@ async def run_job(job):
                     "seconds": ACCOUNT_TIMEOUT,
                     "timings": {},
                 }
-            res["index"] = i + 1
+            res["index"] = global_idx
+            res["cycle"] = cycle
             async with RESULTS_LOCK:
+                job["sent_count"] += 1
+                if res["ok"]:
+                    job["success_count"] += 1
+                else:
+                    job["failed_count"] += 1
+                if res["target_present"]:
+                    job["confirmed_count"] += 1
                 job["results"].append(res)
+                if len(job["results"]) > MAX_STORED_RESULTS:
+                    del job["results"][:len(job["results"]) - MAX_STORED_RESULTS]
             print(
-                f"[{job['job_id']}] account {i + 1} ok={res['ok']} "
-                f"sent={res['invite_sent']} present={res['target_present']} "
-                f"team={res['team_code']} sec={res['seconds']} "
-                f"timings={res.get('timings')} error={res['error']}",
+                f"[{job['job_id']}] acc={global_idx} ok={res['ok']} "
+                f"sent={res['invite_sent']} team={res['team_code']} "
+                f"sec={res['seconds']} timings={res.get('timings')} error={res['error']}",
                 flush=True,
             )
+
+    try:
+        while not job.get("stop_requested"):
+            accounts = load_accounts()
+            if not accounts:
+                job["status"] = "error"
+                job["error"] = "no accounts in XCT_accounts.json"
+                break
+
+            cycle += 1
+            job["cycle"] = cycle
+            n = len(accounts)
+            batch = [accounts[(cursor + k) % n] for k in range(min(BATCH_SIZE, n))]
+            start_idx = cursor
+            cursor = (cursor + len(batch)) % n
+
+            gathered = await asyncio.gather(
+                *(worker(start_idx + k + 1, acc) for k, acc in enumerate(batch)),
+                return_exceptions=True,
+            )
+            for item in gathered:
+                if isinstance(item, BaseException):
+                    print(f"[{job['job_id']}] worker_exc={type(item).__name__}: {item}", flush=True)
+
+            if job.get("stop_requested"):
+                break
             if job["delay"] > 0:
                 await asyncio.sleep(job["delay"])
 
-    try:
-        accounts = job["_accounts"]
-        await asyncio.gather(*(worker(i, acc) for i, acc in enumerate(accounts)))
-        job["status"] = "done"
+        job["status"] = "stopped" if job.get("stop_requested") else job["status"]
     except Exception as e:
         job["status"] = "error"
         job["error"] = f"{type(e).__name__}: {e}"[:200]
@@ -305,16 +345,18 @@ def public_job(job):
         "job_id": job["job_id"],
         "uid": job["uid"],
         "status": job["status"],
-        "total": job["total"],
-        "done": len(results),
-        "success": sum(1 for r in results if r["ok"]),
-        "confirmed": sum(1 for r in results if r["target_present"]),
-        "failed": sum(1 for r in results if not r["ok"]),
+        "mode": "continuous_batch",
+        "batch_size": BATCH_SIZE,
+        "cycle": job.get("cycle", 0),
+        "done": job.get("sent_count", len(results)),
+        "success": job.get("success_count", 0),
+        "confirmed": job.get("confirmed_count", 0),
+        "failed": job.get("failed_count", 0),
         "current": job["current"],
         "wait_seconds": job["wait_seconds"],
         "delay": job["delay"],
         "concurrency": CONCURRENCY,
-        "results": results,
+        "results": results[-50:],
         "error": job.get("error"),
         "created_at": job["created_at"],
         "started_at": job["started_at"],
@@ -326,13 +368,6 @@ def authorized(request):
     if not API_KEY:
         return True
     return request.headers.get("X-API-Key") == API_KEY or request.query.get("key") == API_KEY
-
-
-def clamp_int(value, default, low, high):
-    try:
-        return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
-        return default
 
 
 def clamp_float(value, default, low, high):
@@ -352,6 +387,7 @@ async def health(request):
         "ok": True,
         "service": "XCT OB56 Invite API",
         "accounts": count,
+        "batch_size": BATCH_SIZE,
         "concurrency": CONCURRENCY,
         "active_jobs": running,
     })
@@ -363,8 +399,9 @@ async def index(request):
         "service": "XCT OB56 Invite API",
         "endpoints": {
             "health": "/health",
-            "invite_all_accounts": "/inv?uid=<PLAYER_ID>",
-            "invite_first_5": "/inv?uid=<PLAYER_ID>&limit=5",
+            "start_continuous_20": "/inv?uid=<PLAYER_ID>",
+            "stop_job": "/inv/stop?job_id=<JOB_ID>",
+            "stop_all": "/inv/stop",
             "job_status": "/inv/status?job_id=<JOB_ID>",
         },
     })
@@ -384,8 +421,7 @@ async def inv(request):
         return web.json_response(
             {"ok": False, "error": "no accounts in XCT_accounts.json"}, status=500
         )
-    limit = clamp_int(request.query.get("limit"), len(accounts), 1, len(accounts))
-    accounts = accounts[:limit]
+
     job = {
         "job_id": uuid.uuid4().hex[:12],
         "uid": int(uid_raw),
@@ -393,24 +429,45 @@ async def inv(request):
         "delay": clamp_float(request.query.get("delay"), DEFAULT_DELAY, 0, 30),
         "wait_seconds": clamp_float(request.query.get("wait_seconds"), DEFAULT_WAIT_SECONDS, 0, 30),
         "status": "queued",
-        "total": len(accounts),
+        "cycle": 0,
+        "sent_count": 0,
+        "success_count": 0,
+        "confirmed_count": 0,
+        "failed_count": 0,
+        "stop_requested": False,
         "current": None,
         "results": [],
         "error": None,
         "created_at": int(time.time()),
         "started_at": None,
         "finished_at": None,
-        "_accounts": accounts,
     }
     JOBS[job["job_id"]] = job
     task = asyncio.create_task(run_job(job))
     job["_task"] = task
-    if request.query.get("wait") in ("1", "true", "yes"):
-        await task
-        return web.json_response(public_job(job))
     data = public_job(job)
     data["status_url"] = f"/inv/status?job_id={job['job_id']}"
+    data["stop_url"] = f"/inv/stop?job_id={job['job_id']}"
     return web.json_response(data, status=202)
+
+
+async def inv_stop(request):
+    if not authorized(request):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    job_id = request.query.get("job_id", "").strip()
+    stopped = []
+    if job_id:
+        job = JOBS.get(job_id)
+        if not job:
+            return web.json_response({"ok": False, "error": "job_not_found"}, status=404)
+        job["stop_requested"] = True
+        stopped.append(job_id)
+    else:
+        for jid, job in JOBS.items():
+            if job["status"] in ("queued", "running"):
+                job["stop_requested"] = True
+                stopped.append(jid)
+    return web.json_response({"ok": True, "stopped": stopped})
 
 
 async def inv_status(request):
@@ -427,10 +484,11 @@ def main():
     app.router.add_get("/", index)
     app.router.add_get("/health", health)
     app.router.add_get("/inv", inv)
+    app.router.add_get("/inv/stop", inv_stop)
     app.router.add_get("/inv/status", inv_status)
     print(
         f"XCT OB56 Invite API on http://{HOST}:{PORT} "
-        f"accounts_file={ACCOUNTS_FILE} concurrency={CONCURRENCY}",
+        f"accounts_file={ACCOUNTS_FILE} batch_size={BATCH_SIZE} concurrency={CONCURRENCY}",
         flush=True,
     )
     web.run_app(app, host=HOST, port=PORT)
